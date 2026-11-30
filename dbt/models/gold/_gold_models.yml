@@ -1,0 +1,23 @@
+# Gold tests + documentation.
+# gold_po_receipts: one row per PO (ALL POs, including undelivered ones with 0 received),
+# so invoices against undelivered POs still join in the 3-way match.
+
+models:
+  - name: gold_po_receipts
+    description: "One row per purchase order with receipts aggregated to PO grain. POs with no receipt are included with receipt_count = 0 and total_quantity_received = 0."
+    columns:
+      - name: po_id
+        description: "Purchase order id. One row per PO (grain)."
+        data_tests:
+          - not_null
+          - unique
+      - name: receipt_count
+        description: "Number of receipts (deliveries) for this PO. 0 = nothing delivered."
+        data_tests:
+          - not_null
+      - name: total_quantity_received
+        description: "Total quantity received across all deliveries. 0 (not NULL) when nothing was delivered."
+        data_tests:
+          - not_null
+      - name: first_receipt_date
+        description: "Date of the first delivery. NULL when nothing was delivered (deliberately no not_null test)."

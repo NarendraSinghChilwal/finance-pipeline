@@ -14,4 +14,4 @@ silver as (
 
 select *
 from bronze, silver
-where bronze_rows != silver_submissions
+where bronze_rows is distinct from silver_submissions
