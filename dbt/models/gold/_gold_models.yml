@@ -21,3 +21,20 @@ models:
           - not_null
       - name: first_receipt_date
         description: "Date of the first delivery. NULL when nothing was delivered (deliberately no not_null test)."
+
+  - name: gold_three_way_match
+    description: "3-way match. One row per invoice: the invoice, its PO (ordered), its receipts (arrived), and the supplier as of the invoice date and now. All joins LEFT and to-one, so row count = silver_invoices."
+    columns:
+      - name: invoice_id
+        description: "Grain. Unique: any duplicate means a join fanned out."
+        data_tests:
+          - not_null
+          - unique
+      - name: po_id
+        description: "NULL for invoices without a PO (kept on purpose, flagged in gold_invoice_exceptions)."
+      - name: bank_changed_since_invoice
+        data_tests:
+          - not_null
+      - name: invoice_before_supplier_setup
+        data_tests:
+          - not_null
