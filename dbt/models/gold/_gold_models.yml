@@ -38,3 +38,23 @@ models:
       - name: invoice_before_supplier_setup
         data_tests:
           - not_null
+
+  - name: gold_invoice_exceptions
+    description: "Finance work queue. One row per (invoice_id, exception_type); clean invoices produce no rows. Rules that are symptoms of another are defined not to overlap."
+    columns:
+      - name: invoice_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('gold_three_way_match')
+                field: invoice_id
+      - name: exception_type
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['NO_PO', 'CANCELLED_PO', 'NOTHING_RECEIVED', 'QUANTITY_MISMATCH', 'AMOUNT_MISMATCH', 'CURRENCY_MISMATCH', 'DUPLICATE_SUBMISSION', 'BANK_CHANGED_SINCE_INVOICE', 'INVOICE_BEFORE_SUPPLIER_SETUP']
+      - name: exception_detail
+        data_tests:
+          - not_null

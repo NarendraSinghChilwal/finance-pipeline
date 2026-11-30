@@ -26,3 +26,7 @@ models:
     gold:
       +schema: GOLD          # business logic: 3-way match, exceptions
       +materialized: table
+
+# Business thresholds, agreed with finance. Change here, not in the models.
+vars:
+  amount_tolerance: 1.00     # max invoice vs PO difference (invoice currency) before it's an exception
