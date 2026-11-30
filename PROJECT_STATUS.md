@@ -1,6 +1,6 @@
 # Finance Reconciliation Pipeline -- Project Status & Handoff
 
-Last updated: 2026-11-16. Read this first in any new chat, then continue from "Next steps".
+Last updated: 2026-11-30. Read this first in any new chat, then continue from "Next steps".
 No secrets live in this file or in git. Credentials are in `.env` (gitignored) and `~/.snowflake/` (outside the repo).
 
 ## What this project is
@@ -21,14 +21,14 @@ Scope decision: transformation stays dbt on Snowflake. PySpark is deliberately o
 | 4 | Batch ingestion (S3 -> COPY INTO) | DONE (load proven 2026-11-16, idempotent; LOADER_SVC created) |
 | 5 | Streaming (MSK Serverless, producer/consumer, MERGE on payment_id) | not started |
 | 6 | dbt v2 project + Bronze (4 typed views) + tests | DONE 2026-11-19 (28/28 tests pass) |
-| 7-9 | Silver (dedupe, SCD2 snapshot, incremental), Gold (3-way match + exceptions), unit tests | next (doing dbt BEFORE Kafka) |
+| 7-9 | Silver (dedupe, SCD2, incremental) + Gold (PO receipts, 3-way match, exceptions) | Silver DONE 2026-11-26 (20 tests); Gold G1-G3 DONE 2026-11-30; G4 (unit tests, contract, warn severity) next |
 | 10 | Airflow DAG (Docker) | not started |
 | 11 | GitHub Actions CI/CD (dev/CI/prod databases) | not started |
 | 12 | dbt docs, README with honest Status section | not started |
 
 ## Environment facts
 - Machine: Mac (Apple silicon), zsh, VS Code terminal, Python 3.11 venv at `.venv`, project root `~/Desktop/finance pipeline`.
-- Repo: github.com/NarendraSinghChilwal/finance-pipeline (branch main). Latest commit when written: a128a71.
+- Repo: github.com/NarendraSinghChilwal/finance-pipeline (branch main). Latest commit when written: 06be9cd.
 - Terraform 1.15.x installed via `brew install hashicorp/tap/terraform`. State is LOCAL (gitignored). Saved plans (`tfplan`) are gitignored.
 - AWS: region eu-west-1. Admin identity = IAM user `NarendraChilwal` (MFA), CLI profile `finance-pipeline`.
   Service identity = IAM user `finance-pipeline-loader` (S3 put/get/delete/list on ONE bucket only), keys in `.env` as LOADER_AWS_*.
@@ -69,7 +69,29 @@ Scope decision: transformation stays dbt on Snowflake. PySpark is deliberately o
 - Tests: models/bronze/_bronze_models.yml (26 generic: not_null, unique on po_id/receipt_id only, accepted_values, relationships) +
   tests/assert_bronze_rowcounts_match_raw.sql (technical reconciliation) + tests/assert_due_date_not_before_invoice_date.sql
   (written by Narendra). NOT tested on purpose: unique invoice_id / supplier_id, not_null invoice po_id (real business events).
-- Interview doc: claude.ai Project file claude/interview-question-bank.md (Part A coding cheat sheet, Part B 43 questions).
+- Silver (written by Narendra, dbt/models/silver):
+  silver_invoices = one row per invoice_id: first submission kept (ROW_NUMBER over invoice_id ORDER BY ingested_at, _source_row_number,
+  QUALIFY = 1), submission_count = COUNT(*) OVER (PARTITION BY invoice_id). INCREMENTAL (unique_key invoice_id, MERGE): later runs reprocess
+  ALL Bronze rows of invoice_ids touched by new loads (_loaded_at > max in {{ this }}), so first-kept + count stay correct on full history.
+  12,000 rows. silver_suppliers = SCD2 derived with LEAD (no snapshot: the feed already contains history): valid_from = updated_at,
+  valid_to = LEAD(updated_at), is_current = valid_to IS NULL. 467 rows, 400 current. Tests: _silver_models.yml + singular tests
+  (invoice reconciliation SUM(submission_count) = Bronze rows; suppliers grain, valid dates, current flag, rowcount = Bronze). 20 pass.
+  silver_purchase_orders/receipts deliberately NOT built: POs and receipts are already unique (Gold reads Bronze directly).
+- Gold (dbt/models/gold, all tables):
+  gold_po_receipts = one row per PO (ALL 10,000 POs, LEFT JOIN receipts aggregated per PO first: no fan-out). Undelivered POs kept with
+  receipt_count = 0 / total_quantity_received = 0 (3,342 POs). Profiling: max 1 receipt per PO today, aggregated anyway (partial deliveries).
+  gold_three_way_match = one row per invoice (12,000): FROM silver_invoices, LEFT to-one joins to POs, gold_po_receipts, supplier AS OF
+  invoice date (half-open range on valid_from::date / valid_to::date) and current supplier. received_value = received qty x unit_price.
+  invoice_before_supplier_setup (293 invoices dated 1-79 days before the supplier's first version; 9 same-day misses were a DATE vs
+  TIMESTAMP bug, fixed with ::date). bank_changed_since_invoice (906).
+  gold_invoice_exceptions = long format, one row per (invoice_id, exception_type), UNION ALL of 9 rules. Counts: BANK_CHANGED 906,
+  QUANTITY_MISMATCH 832, CURRENCY_MISMATCH 707, AMOUNT_MISMATCH 507 (same currency only, tolerance = var amount_tolerance 1.00 in
+  dbt_project.yml), NO_PO 470, CANCELLED_PO 386, DUPLICATE_SUBMISSION 360, INVOICE_BEFORE_SUPPLIER_SETUP 293, NOTHING_RECEIVED 0
+  (every billed-undelivered invoice is on a CANCELLED PO; rule kept for real data -> prove it with a dbt unit test in G4).
+  Overlap rule: root cause only where one problem causes another (cancelled -> nothing received; currency -> amount); independent ones overlap.
+  Tests: grain/unique/not_null/accepted_values/relationships + reconciliations (qty Gold = Bronze, 3-way rowcount = Silver). All pass.
+- Reconciliation tests use IS DISTINCT FROM (not !=) so a NULL SUM on an empty table cannot silently pass.
+- Interview doc: claude.ai Project file claude/interview-question-bank.md (Part A coding cheat sheet, Part B questions, updated 2026-11-30).
 - SQL lives in sql/ (versioned); Snowsight worksheets are only where it is run.
 - Phase 2 objects (all Terraform): warehouses LOADING_WH / TRANSFORMING_WH / REPORTING_WH (XSMALL, auto_suspend 60, auto_resume,
   initially suspended, statement timeout 1800s); database FINANCE_DEV (var `snowflake_database_name`, retention 1 day, PUBLIC dropped);
@@ -107,11 +129,11 @@ Scope decision: transformation stays dbt on Snowflake. PySpark is deliberately o
 - Terraform splits provider roles: SYSADMIN creates objects, SECURITYADMIN creates roles/grants. ACCOUNTADMIN is never held by automation.
 
 ## Next steps (in order)
-1. Silver: dedupe invoice re-submissions (decide the rule: keep first submission, flag the rest for Gold), SCD2 snapshot for suppliers
-   (dbt snapshot on supplier_id, updated_at), incremental model where it makes sense; tests: unique invoice_id AFTER dedupe,
-   one current row per supplier.
-2. Gold: 3-way match (PO <-> receipt <-> invoice) + exception tables for the 7 batch anomalies; dbt unit tests for the matching logic;
-   model contract on Gold; warn-severity on exception counts. Optional: docs/source_to_target_mapping.md.
+1. Gold G4: dbt unit tests for the exception rules (esp. NOTHING_RECEIVED, which real data never triggers), model contract on
+   gold_invoice_exceptions, warn-severity test on exception counts. Narendra writes docs/data_dictionary.md (grain, key, nullable
+   columns, links per table). Optional: docs/source_to_target_mapping.md.
+2. Decide before the Snowflake trial ends (~2026-12-16): finish within the window, add a card (pay-as-you-go), or rebuild in a new
+   trial with Terraform (proves reproducibility).
 3. Phase 5 (MSK Serverless): create per session and DELETE (not stop) at the end -- no auto-suspend. IAM auth only.
    Consumer test "same payment delivered twice -> one row". Add UPDATE to LOADER_ROLE's RAW grants for the MERGE. Then Gold part 2
    (late + partial payment anomalies).
@@ -119,6 +141,9 @@ Scope decision: transformation stays dbt on Snowflake. PySpark is deliberately o
 
 ## Open items
 - Check the Snowflake activation email was clicked.
+- Snowflake trial ends ~2026-12-16. Remaining (approx. sessions): Gold G4 1, Kafka + Gold part 2 2-3, Airflow 2, CI/CD + docs 1-2.
+- dbt 2.0.13 is available: do NOT upgrade mid-project (pinned 2.0.12); upgrade later as a separate, tested change.
+- _loaded_at shows -0800 (account default timezone) while ingested_at is UTC: set TIMEZONE='UTC' on service users (Terraform).
 - Stray file `Good.docx` in the project root (gitignored, harmless).
 - Remote Terraform state, second environment, encrypted key in a secrets manager = "what I'd change for production" (README Status section).
 
@@ -144,6 +169,16 @@ Scope decision: transformation stays dbt on Snowflake. PySpark is deliberately o
 - dbt v2 surfaced on install (newer than Claude's training); chose v2 as vendor default for new projects, pinned 2.0.12.
 - Saving a dbt model changes nothing in Snowflake until `dbt run`; a moved file shows as a strikethrough tab in VS Code (saving recreates it).
 - Profiling before testing: rows vs distinct ids showed which `unique` tests would be noise. "A test encodes what must ALWAYS be true at that layer."
+- Silver dedupe: duplicates were exact copies with tied ingested_at; only _source_row_number (position in file, not a time) differed ->
+  tiebreaker needed for a deterministic winner. Broke the model on purpose (= 2): unique still passed, only reconciliation failed.
+- Incremental + dedupe trap: a window only sees the filtered batch and MERGE blindly overwrites -> filter by affected KEYS, reprocess full history.
+- `git add dbt/models/silver` committed a broken draft (silver_purchase_orders.sql); removed with git rm. Read git status before git add.
+- Reconciliation with != passes silently when a SUM is NULL (empty table): switched all to IS DISTINCT FROM.
+- 3-way match check found 302 invoices with no supplier version: profiled -> 9 were a DATE vs TIMESTAMP bug (fixed), 293 genuinely
+  predate supplier setup (turned into a named flag). Predicted the new counts before rerunning (302 -> 293, 1,207 -> 906).
+- A rule returning 0 rows (NOTHING_RECEIVED) is profiled before accepting it: all 386 billed-undelivered invoices were on CANCELLED POs.
+- Recurring slips to watch: YAML indentation (column number in the error = wrong indent on that line), missing ';', unsaved files (●),
+  running dbt outside dbt/, pasting a test into a model file (self-reference).
 
 ## How to work with me (Narendra)
 - I want exact commands and copy-paste code and clear "do this next" steps, not a stream of questions. I am short on patience for long setup.
